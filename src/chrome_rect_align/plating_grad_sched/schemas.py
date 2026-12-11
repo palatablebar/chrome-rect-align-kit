@@ -58,7 +58,13 @@ class RectifierGradAccumulator:
 
 @dataclass(frozen=True)
 class RectifierStepUpdate:
-    """Committed rectifier ampere control update after step-boundary clipping."""
+    """Committed rectifier ampere control update after step-boundary clipping.
+
+    ``active_count`` is the number of contributing jigs (masked, burn-edge,
+    pinhole, and pre-emptively isolated suspects are already excluded) and
+    ``area_weight_sum`` is their total cathode area, i.e. the normalization
+    denominator of the area-weighted tuning gradient.
+    """
 
     tank_id: str
     rule_version: int
@@ -70,6 +76,7 @@ class RectifierStepUpdate:
     was_clipped: bool
     effective_lr: float
     ampere_delta: float
+    area_weight_sum: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize committed gradient step update."""
@@ -84,4 +91,5 @@ class RectifierStepUpdate:
             "was_clipped": self.was_clipped,
             "effective_lr": self.effective_lr,
             "ampere_delta": self.ampere_delta,
+            "area_weight_sum": self.area_weight_sum,
         }

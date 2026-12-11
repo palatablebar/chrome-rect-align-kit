@@ -33,7 +33,13 @@ def empty_grad_accumulator(tank_id: str, rule_version: int) -> RectifierGradAccu
 def accumulate_micro_batch(
     acc: RectifierGradAccumulator, samples: Sequence[SanitizedJigSample], config: GradSchedConfig
 ) -> RectifierGradAccumulator:
-    """Accumulate raw ampere gradient residuals in Decimal without premature clipping."""
+    """Accumulate area-weighted ampere gradient residuals in Decimal without premature clipping.
+
+    Each contributing jig weighs in proportion to its cathode plating area, so
+    small-area jigs cannot drag the shared-bus tuning gradient with local
+    current spikes. Masked samples and samples from other tanks contribute
+    exactly zero; callers pre-filter jigs that exited this batch's tuning.
+    """
     if acc.rule_version != config.rule_version:
         raise ValueError(f"Stale gradient accumulator version {acc.rule_version} != active {config.rule_version}")
     with localcontext() as ctx:
@@ -43,8 +49,9 @@ def accumulate_micro_batch(
         for sample in samples:
             if sample.is_masked or sample.tank_id != acc.tank_id:
                 continue
-            grad_sum += (Decimal(str(sample.current_density_ma)) - target) / scale
-            area_sum += Decimal(str(sample.cathode_area_dm2))
+            area = Decimal(str(sample.cathode_area_dm2))
+            grad_sum += area * (Decimal(str(sample.current_density_ma)) - target) / scale
+            area_sum += area
             added += 1
         return RectifierGradAccumulator(
             acc.tank_id, acc.rule_version, acc.micro_batches + 1,
@@ -80,15 +87,16 @@ def compute_cosine_lr(step_index: int, config: GradSchedConfig) -> float:
 def commit_gradient_step(
     acc: RectifierGradAccumulator, config: GradSchedConfig, step_index: int
 ) -> RectifierStepUpdate:
-    """Normalize accumulated gradient, clip once at step boundary, and schedule delta."""
+    """Normalize by total contributing area, clip once at step boundary, and schedule delta."""
     if acc.rule_version != config.rule_version:
         raise ValueError(f"Cannot commit gradient v{acc.rule_version} under rule v{config.rule_version}")
     eff_lr = compute_cosine_lr(step_index, config)
-    if acc.active_count <= 0:
-        return RectifierStepUpdate(acc.tank_id, config.rule_version, step_index, 0, 0.0, 0.0, 0.0, False, eff_lr, 0.0)
+    area_sum_dec = Decimal(acc.area_weight_sum_str)
+    if acc.active_count <= 0 or area_sum_dec <= _ZERO:
+        return RectifierStepUpdate(acc.tank_id, config.rule_version, step_index, 0, 0.0, 0.0, 0.0, False, eff_lr, 0.0, 0.0)
     with localcontext() as ctx:
         ctx.prec, ctx.rounding = _CALC_PREC, ROUND_HALF_EVEN
-        raw_dec = Decimal(acc.grad_sum_str) / Decimal(acc.active_count)
+        raw_dec = Decimal(acc.grad_sum_str) / area_sum_dec
         norm_dec, max_dec = abs(raw_dec), Decimal(str(config.max_grad_norm))
         was_clipped = norm_dec > max_dec
         clipped_dec = raw_dec * (max_dec / norm_dec) if (was_clipped and norm_dec > _ZERO) else raw_dec
@@ -96,23 +104,30 @@ def commit_gradient_step(
         return RectifierStepUpdate(
             acc.tank_id, config.rule_version, step_index, acc.active_count,
             float(raw_dec), clipped, float(norm_dec), was_clipped, eff_lr, -eff_lr * clipped,
+            float(area_sum_dec),
         )
 
 
 def grad_accumulator_from_tank_cell(
     cell: TankCellAccumulator, config: GradSchedConfig
 ) -> RectifierGradAccumulator:
-    """Derive exact equivalent gradient accumulator directly from TankCellAccumulator."""
+    """Derive exact equivalent area-weighted gradient accumulator from a TankCellAccumulator.
+
+    Uses the reserved ``weighted_amp_sum = sum(cd_i * area_i)`` and
+    ``total_area_sum = sum(area_i)`` channels so the sharded reduction path
+    and the streaming accumulation path stay bit-equivalent.
+    """
     if cell.rule_version != config.rule_version:
         raise ValueError("TankCellAccumulator rule_version does not match GradSchedConfig")
     if cell.active_count == 0:
         return empty_grad_accumulator(cell.tank_id, config.rule_version)
     with localcontext() as ctx:
         ctx.prec, ctx.rounding = _CALC_PREC, ROUND_HALF_EVEN
-        total_offset = Decimal(cell.active_count) * (Decimal(cell.anchor_cd) - Decimal(str(config.target_cd_ma))) + Decimal(cell.sum_dx_cd)
+        total_area = Decimal(cell.total_area_sum)
+        weighted_offset = Decimal(cell.weighted_amp_sum) - Decimal(str(config.target_cd_ma)) * total_area
         return RectifierGradAccumulator(
             cell.tank_id, config.rule_version, 1, cell.active_count,
-            _fmt_dec(total_offset / Decimal(str(config.max_cd_delta))), cell.total_area_sum,
+            _fmt_dec(weighted_offset / Decimal(str(config.max_cd_delta))), cell.total_area_sum,
         )
 
 

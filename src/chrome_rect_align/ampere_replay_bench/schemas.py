@@ -17,6 +17,8 @@ class ModeSnapshot:
     clipped_grad: float
     burn_weight_sum: float
     digest: str
+    tuning_count: int = 0
+    intervene_now_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

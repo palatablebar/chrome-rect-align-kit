@@ -11,7 +11,7 @@ from typing import Any
 from .ampere_replay_bench import generate_synthetic_jigs, verify_five_mode_parity
 from .anode_jig_loader import AnodeJigLoader, JigCurrentSample, LoaderPolicy, partition_by_tank_and_shard
 from .bath_ampere_norm import BathAmpereNormalizer, BathNormRule, normalize_tank_samples
-from .burn_edge_arbiter import BurnArbiterPolicy, BurnEdgeArbiter
+from .burn_edge_arbiter import BurnArbiterPolicy, BurnEdgeArbiter, tuning_exclusion_keys
 from .plating_grad_sched import GradSchedConfig, PlatingGradScheduler
 from .rectifier_ckpt_db import BathRuleVersion, RectifierCheckpointStore
 from .tank_cell_reducer import (
@@ -128,14 +128,23 @@ class PlatingAlignmentWorkflow:
                 shard_samples = shards[shard_id]
                 tank_samples.extend(shard_samples)
                 delta_acc = merge_accumulators(delta_acc, reduce_shard(tank_id, shard_samples, rule_ver))
-                self._scheduler.accumulate(tank_id, shard_samples)
 
-            grad_update = self._scheduler.commit(tank_id)
+            # Arbitrate before tuning: the deterministic burn report decides
+            # which jigs exit this batch's rectifier gradient (confirmed burn,
+            # pinhole drift, and suspects ruled INTERVENE_NOW).
             delta_summary = summarize_accumulator(delta_acc)
             norm_batch = normalize_tank_samples(
                 tank_id, tank_samples, self._normalizer.rule, precomputed_stats=to_baseline_stats(delta_acc)
             )
             burn_report = self._arbiter.evaluate(norm_batch, delta_summary)
+            excluded_keys = tuning_exclusion_keys(burn_report)
+
+            for shard_id in sorted(shards):
+                tuning_samples = [
+                    s for s in shards[shard_id] if s.canonical_key() not in excluded_keys
+                ]
+                self._scheduler.accumulate(tank_id, tuning_samples)
+            grad_update = self._scheduler.commit(tank_id)
             tank_commit_key = f"{base_key}:{tank_id}"
             tank_digest = hashlib.sha256(
                 f"{tank_id}|{rule_ver}|{delta_summary.digest}|{len(tank_samples)}".encode("utf-8")
@@ -153,6 +162,11 @@ class PlatingAlignmentWorkflow:
                 "state_version": commit_res.checkpoint.state_version,
                 "summary": summarize_accumulator(commit_res.checkpoint.accumulator).to_dict(),
                 "gradient": grad_update.to_dict(), "burn": burn_report.to_dict(),
+                "tuning": {
+                    "contributing_count": grad_update.active_count,
+                    "excluded_count": len(excluded_keys),
+                    "area_weight_sum": grad_update.area_weight_sum,
+                },
             }
 
         return BatchAlignmentOutcome(

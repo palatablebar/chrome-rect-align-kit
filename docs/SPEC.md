@@ -28,8 +28,22 @@
 2. **掩码零贡献不变式**：向任意有效批次中插入任意数量的空挂具（`is_dummy_cathode=True`）、掩码关闭（`active_mask=False`）或缺失哨兵记录，槽位 `active_count`、`mean_cd`、`std_cd`、梯度和有效挂具烧焦权重必须与未插入前完全一致。
 3. **高基线与零方差不变式**：当输入具有 `10^8` 级基准偏置与 `10^-2` 级微幅波动时，计算方差不得因大数相消坍塌为零或负数；当所有有效样本完全相同时，`std_cd == 0.0` 且归一化分数恒为 `0.0`。
 4. **极值防溢不变式**：当边角烧焦原始分值同时包含 `+1200.0` 与 `-1200.0` 时，归一权重必须全部有限、非负且求和等于 `1.0`（误差 `< 1e-12`）。
+5. **面积加权调参不变式**：正常件的调参梯度按其 `cathode_area_dm2` 占槽内总受镀面积的比例加权（`grad = Σ area·(cd-target)/scale / Σ area`），小面积挂具的电流尖峰不得带偏整槽母线；分片流式累积与槽级归约导出结果偏差 `< 1e-12`。
+6. **调参退出不变式**：判定为 `BURN_QUARANTINED`、`PINHOLE_DRIFT` 的挂具以及被裁定 `INTERVENE_NOW` 的疑似件，在退出本批调参后，梯度与从未上报这些挂具的全量计算结果偏差 `< 1e-12`，且该退出集合在乱序到达与中断续跑（幂等重放）下完全一致。
+7. **疑似干预裁定不变式**：疑似烧边（分值处于 `[suspect_score_ratio, 1) × burn_score_threshold` 波段）挂具的干预裁定（`INTERVENE_NOW` / `DEFER_CONFIRM`）仅取决于确定性槽级统计与量化依据（面积占比、母线扰动估计、分值紧迫度），与到达顺序、分片方式无关。
 
-## 3. 持久化与并发协议
+## 3. 疑似烧边干预裁定契约
+
+- 疑似波段：原始分值落入 `[suspect_score_ratio × burn_score_threshold, burn_score_threshold)` 且未命中针孔漂移的有效挂具标记为 `SUSPECT`。
+- 裁定规则（确定性，逐挂具独立）：
+  1. 分值 `>= urgent_score_ratio × burn_score_threshold` → `INTERVENE_NOW`（`imminent_burn_score_urgent`）：确诊临近，等待会错过处置窗口。
+  2. 否则，若预防性隔离引起的母线扰动 `bus_disturbance <= bus_disturbance_budget` → `INTERVENE_NOW`（`low_bus_disturbance_preemptive`）：小面积占比挂具隔离代价低。
+  3. 否则 → `DEFER_CONFIRM`（`bus_disturbance_above_budget`）：立即干预对母线扰动超预算，留待下一确诊窗口，本批继续参与调参。
+- 母线扰动估计：从调参候选集合（有效且未确诊退出的挂具）中移除该疑似件前后，面积加权平均残差的精确位移 `|G' - G|`（Decimal 计算，单位为目标偏移比）。
+- 裁定依据随 `JigBurnDecision` 与 `TankBurnReport.to_dict()` 输出：`area_share`（受镀面积占比）、`bus_disturbance`、`intervention`、`intervention_reason`。
+- `INTERVENE_NOW` 的疑似件与确诊烧边/针孔件一同进入 `tuning_exclusion_keys`，退出本批调参梯度。
+
+## 4. 持久化与并发协议
 
 - 数据库路径可配置为本地文件路径或 `:memory:`，文件模式下默认启用 WAL 模式。
 - 写事务统一使用 `BEGIN IMMEDIATE`，防止多写者读改写竞态。
@@ -40,16 +54,16 @@
 - 乐观锁：调用方传入 `expected_state_version` 且与库内当前版本不符时，事务回滚并抛出乐观锁错误。
 - 版本回滚：切换到历史 `rule_version` 后，下游归一化、梯度累积与烧焦仲裁立即采用目标版本参数，槽位读取目标版本对应的隔离检查点，不受废弃版本数据干扰。
 
-## 4. CLI 与 HTTP 契约
+## 5. CLI 与 HTTP 契约
 
-### 4.1 CLI 子命令
+### 5.1 CLI 子命令
 
 - `python3 -m chrome_rect_align.cli demo`（别名 `run`）：输出包含 `active_rule_version`、`parity_max_delta`、`tanks`、`quarantined_future`、`burn_quarantined`、`checkpoint_digest` 的 JSON。
 - `python3 -m chrome_rect_align.cli bench --items N --batches B`：输出 `items`、`batches`、`throughput_items_per_sec`、`p95_latency_ms`、`peak_memory_kb`、`bytes_per_item` 的 JSON。
-- `python3 -m chrome_rect_align.cli fault-replay`（别名 `fuzz`）：执行 7 项核心故障与等价校验并输出逐项结果 JSON，全部通过返回退出码 `0`。
+- `python3 -m chrome_rect_align.cli fault-replay`（别名 `fuzz`）：执行 10 项核心故障与等价校验并输出逐项结果 JSON，全部通过返回退出码 `0`。
 - `python3 -m chrome_rect_align.cli serve --host 0.0.0.0 --port 8000`：启动多线程标准库 HTTP 服务。
 
-### 4.2 HTTP 端点
+### 5.2 HTTP 端点
 
 - `GET /healthz` -> `200 {"status": "ok", "active_rule_version": ...}`
 - `GET /routes` -> `200 {"routes": [...]}`
@@ -60,7 +74,7 @@
 - `POST /api/v1/plating/retract` -> `200 {"retracted": true, "checkpoint": ...}` / `404`（记录不存在）
 - 未知路径 -> `404 {"error": "not_found", "path": ...}`
 
-## 5. 二期演进接口兼容约定
+## 6. 二期演进接口兼容约定
 
 - `JigCurrentSample` 新增字段需提供向后兼容默认值，避免破坏已有 JSON 载荷。
 - `bath_rule_versions` 新增扩展状态（如影子验证）不得改变现有 `ACTIVE` 单版本约束。

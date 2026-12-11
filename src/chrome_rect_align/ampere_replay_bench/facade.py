@@ -12,10 +12,13 @@ from chrome_rect_align.anode_jig_loader import (
     SENTINEL_MISSING_CD, JigCurrentSample, LoaderPolicy, ingest_jig_samples, iter_bounded_chunks,
 )
 from chrome_rect_align.bath_ampere_norm import BathNormRule, normalize_tank_samples
-from chrome_rect_align.burn_edge_arbiter import BurnArbiterPolicy, compute_stable_risk_weights, evaluate_tank_burn_risk
+from chrome_rect_align.burn_edge_arbiter import (
+    BurnArbiterPolicy, JigBurnDecision, TankBurnReport, compute_stable_risk_weights,
+    evaluate_tank_burn_risk, tuning_exclusion_keys,
+)
 from chrome_rect_align.plating_grad_sched import (
     GradSchedConfig, PlatingGradScheduler, accumulate_micro_batch, commit_gradient_step,
-    empty_grad_accumulator, merge_grad_accumulators,
+    empty_grad_accumulator, grad_accumulator_from_tank_cell, merge_grad_accumulators,
 )
 from chrome_rect_align.rectifier_ckpt_db import OptimisticLockError, RectifierCheckpointStore
 from chrome_rect_align.tank_cell_reducer import (
@@ -64,22 +67,31 @@ def _eval_mode(
     grad_cfg = GradSchedConfig(rule_version=rule_version, target_cd_ma=target_cd_ma)
     burn_policy = BurnArbiterPolicy(rule_version=rule_version)
     acc = empty_accumulator(tank_id, rule_version)
-    grad_acc = empty_grad_accumulator(tank_id, rule_version)
     all_sanitized = []
+    chunk_sanitized: list[list] = []
     for chunk in chunks:
         part = ingest_jig_samples(chunk, policy)
         tank_samples = [s for s in part.all_in_window if s.tank_id == tank_id]
+        chunk_sanitized.append(tank_samples)
         all_sanitized.extend(tank_samples)
         acc = merge_accumulators(acc, reduce_shard(tank_id, tank_samples, rule_version))
-        part_grad = accumulate_micro_batch(empty_grad_accumulator(tank_id, rule_version), tank_samples, grad_cfg)
-        grad_acc = merge_grad_accumulators(grad_acc, part_grad)
     summary = summarize_accumulator(acc)
-    step = commit_gradient_step(grad_acc, grad_cfg, step_index=0)
     norm_batch = normalize_tank_samples(tank_id, all_sanitized, norm_rule, precomputed_stats=to_baseline_stats(acc))
     burn_report = evaluate_tank_burn_risk(norm_batch, summary, burn_policy)
+    # Tuning exclusions come from the deterministic tank-level report, so every
+    # execution mode filters exactly the same jigs before accumulating the
+    # area-weighted gradient in its own chunking.
+    excluded = tuning_exclusion_keys(burn_report)
+    grad_acc = empty_grad_accumulator(tank_id, rule_version)
+    for tank_samples in chunk_sanitized:
+        tuning_samples = [s for s in tank_samples if s.canonical_key() not in excluded]
+        part_grad = accumulate_micro_batch(empty_grad_accumulator(tank_id, rule_version), tuning_samples, grad_cfg)
+        grad_acc = merge_grad_accumulators(grad_acc, part_grad)
+    step = commit_gradient_step(grad_acc, grad_cfg, step_index=0)
     return ModeSnapshot(
         mode, summary.active_count, summary.mean_cd, summary.std_cd,
         step.clipped_grad, burn_report.weight_sum, summary.digest,
+        step.active_count, burn_report.intervene_now_count,
     )
 
 
@@ -114,7 +126,11 @@ def verify_five_mode_parity(
             max_delta, abs(snap.mean_cd - ref.mean_cd), abs(snap.std_cd - ref.std_cd),
             abs(snap.clipped_grad - ref.clipped_grad), abs(snap.burn_weight_sum - ref.burn_weight_sum),
         )
-        if snap.digest != ref.digest or snap.active_count != ref.active_count:
+        if (
+            snap.digest != ref.digest or snap.active_count != ref.active_count
+            or snap.tuning_count != ref.tuning_count
+            or snap.intervene_now_count != ref.intervene_now_count
+        ):
             digests_match = False
     return ParityCheckReport(tank_id, max_delta <= tolerance and digests_match, max_delta, tolerance, snapshots)
 
@@ -146,6 +162,133 @@ def run_fault_replay(seed: int = 9913) -> FaultReplayReport:
         FaultCheckResult("causal_watermark_fence", len(fut_part.future_quarantined) > 0 and all(s.sample_ts_ms <= wm for s in fut_part.all_in_window), f"future_quarantined={len(fut_part.future_quarantined)}", float(len(fut_part.future_quarantined))),
         FaultCheckResult("extreme_burn_weights", all(math.isfinite(w) and w >= 0.0 for w in ext_w) and ext_err < 1e-12, f"weight_sum_err={ext_err:.3e}", ext_err),
     ]
+
+    # Area-weighted tuning: a small-area jig spike cannot skew the shared bus.
+    wm2 = 1_700_000_200_000
+    area_cfg = GradSchedConfig(1, 100_000_000.0)
+    area_samples = [
+        JigCurrentSample("TANK-CR01", "S1", "J-BIG", 1, wm2 - 2, 1e8 + 100.0, 55.0, cathode_area_dm2=3.0),
+        JigCurrentSample("TANK-CR01", "S1", "J-SMALL", 2, wm2 - 1, 1e8 - 50.0, 55.0, cathode_area_dm2=1.0),
+    ]
+    area_part = ingest_jig_samples(area_samples, LoaderPolicy(watermark_ms=wm2))
+    area_step = commit_gradient_step(
+        accumulate_micro_batch(empty_grad_accumulator("TANK-CR01", 1), area_part.all_in_window, area_cfg), area_cfg, 0
+    )
+    shuffled_step = commit_gradient_step(
+        accumulate_micro_batch(
+            empty_grad_accumulator("TANK-CR01", 1),
+            ingest_jig_samples(list(reversed(area_samples)), LoaderPolicy(watermark_ms=wm2)).all_in_window,
+            area_cfg,
+        ),
+        area_cfg, 0,
+    )
+    cell_step = commit_gradient_step(
+        grad_accumulator_from_tank_cell(reduce_shard("TANK-CR01", area_part.all_in_window, 1), area_cfg), area_cfg, 0
+    )
+    weighted_expected, uniform_expected = (3.0 * 2.0 + 1.0 * -1.0) / 4.0, (2.0 + -1.0) / 2.0
+    area_delta = abs(area_step.raw_grad - weighted_expected)
+    checks.append(FaultCheckResult(
+        "area_weighted_tuning_gradient",
+        area_delta < 1e-12
+        and abs(area_step.raw_grad - uniform_expected) > 1e-6
+        and abs(shuffled_step.raw_grad - weighted_expected) < 1e-12
+        and abs(cell_step.raw_grad - weighted_expected) < 1e-12,
+        f"weighted={area_step.raw_grad:.6f},uniform={uniform_expected:.6f},cell_delta={abs(cell_step.raw_grad - weighted_expected):.3e}",
+        area_delta,
+    ))
+
+    # Confirmed burn-edge and pinhole jigs exit this batch's tuning gradient.
+    normals = [
+        JigCurrentSample("TANK-CR01", "S1", f"J-N{i}", i, wm2 - 100 + i, 1e8 + float(i), 55.0,
+                         cathode_area_dm2=round(0.8 + 0.2 * i, 3))
+        for i in range(8)
+    ]
+    mixed = normals + [
+        JigCurrentSample("TANK-CR01", "S1", "J-BURN", 90, wm2 - 90, 1e8 + 300.0, 55.0, cathode_area_dm2=1.5),
+        JigCurrentSample("TANK-CR01", "S1", "J-PIN", 91, wm2 - 89, 1e8 + 3.0, 58.0, cathode_area_dm2=1.2),
+    ]
+    mixed_part = ingest_jig_samples(mixed, LoaderPolicy(watermark_ms=wm2))
+    mixed_acc = reduce_shard("TANK-CR01", mixed_part.all_in_window, 1)
+    mixed_norm = normalize_tank_samples(
+        "TANK-CR01", mixed_part.all_in_window, BathNormRule(1, 1e8), precomputed_stats=to_baseline_stats(mixed_acc)
+    )
+    mixed_report = evaluate_tank_burn_risk(mixed_norm, summarize_accumulator(mixed_acc), BurnArbiterPolicy(1))
+    excluded = tuning_exclusion_keys(mixed_report)
+    excluded_ids = tuple(sorted(d.jig_id for d in mixed_report.decisions if d.excluded_from_tuning))
+    pipeline_grad = commit_gradient_step(
+        accumulate_micro_batch(
+            empty_grad_accumulator("TANK-CR01", 1),
+            [s for s in mixed_part.all_in_window if s.canonical_key() not in excluded],
+            area_cfg,
+        ),
+        area_cfg, 0,
+    )
+    normals_only_grad = commit_gradient_step(
+        accumulate_micro_batch(
+            empty_grad_accumulator("TANK-CR01", 1),
+            ingest_jig_samples(normals, LoaderPolicy(watermark_ms=wm2)).all_in_window,
+            area_cfg,
+        ),
+        area_cfg, 0,
+    )
+    exit_delta = abs(pipeline_grad.raw_grad - normals_only_grad.raw_grad)
+    checks.append(FaultCheckResult(
+        "burn_pinhole_exit_tuning",
+        excluded_ids == ("J-BURN", "J-PIN") and exit_delta < 1e-12 and pipeline_grad.active_count == 8,
+        f"excluded={excluded_ids},grad_delta={exit_delta:.3e}",
+        exit_delta,
+    ))
+
+    # Suspect intervention arbitration: quantified intervene-vs-defer ruling.
+    def _suspect_report(
+        suspect_cd: float, suspect_area: float, normal_area: float, shuffle: bool = False
+    ) -> TankBurnReport:
+        cds = (-20.0, -10.0, 10.0, 20.0)
+        samples = [
+            JigCurrentSample("TANK-CR01", "S1", f"J-N{i}", i, wm2 - 200 + i, 1e8 + d, 55.0,
+                             cathode_area_dm2=normal_area)
+            for i, d in enumerate(cds)
+        ]
+        samples.append(
+            JigCurrentSample("TANK-CR01", "S1", "J-SUSPECT", 99, wm2 - 190, 1e8 + suspect_cd, 55.0,
+                             cathode_area_dm2=suspect_area)
+        )
+        if shuffle:
+            samples = list(reversed(samples))
+        part = ingest_jig_samples(samples, LoaderPolicy(watermark_ms=wm2))
+        acc = reduce_shard("TANK-CR01", part.all_in_window, 1)
+        nb = normalize_tank_samples(
+            "TANK-CR01", part.all_in_window, BathNormRule(1, 1e8), precomputed_stats=to_baseline_stats(acc)
+        )
+        return evaluate_tank_burn_risk(nb, summarize_accumulator(acc), BurnArbiterPolicy(1))
+
+    def _suspect_decision(report: TankBurnReport) -> JigBurnDecision:
+        return next(d for d in report.decisions if d.jig_id == "J-SUSPECT")
+
+    d_small = _suspect_decision(_suspect_report(40.0, 0.5, 2.0))
+    d_big = _suspect_decision(_suspect_report(40.0, 20.0, 0.5))
+    d_urgent = _suspect_decision(_suspect_report(50.0, 20.0, 0.5))
+    d_small_shuffled = _suspect_decision(_suspect_report(40.0, 0.5, 2.0, shuffle=True))
+    arbitration_ok = (
+        d_small.status == "SUSPECT"
+        and d_small.intervention == "INTERVENE_NOW"
+        and d_small.intervention_reason == "low_bus_disturbance_preemptive"
+        and d_big.status == "SUSPECT"
+        and d_big.intervention == "DEFER_CONFIRM"
+        and d_big.intervention_reason == "bus_disturbance_above_budget"
+        and d_big.bus_disturbance > 0.5
+        and d_urgent.intervention == "INTERVENE_NOW"
+        and d_urgent.intervention_reason == "imminent_burn_score_urgent"
+        and d_small_shuffled == d_small
+    )
+    checks.append(FaultCheckResult(
+        "suspect_intervention_arbitration",
+        arbitration_ok,
+        f"small={d_small.intervention}/{d_small.intervention_reason},"
+        f"big={d_big.intervention}/{d_big.intervention_reason},"
+        f"urgent={d_urgent.intervention}/{d_urgent.intervention_reason}",
+        d_big.bus_disturbance,
+    ))
 
     store = RectifierCheckpointStore(":memory:")
     try:
@@ -204,9 +347,14 @@ def run_memory_latency_bench(
                         continue
                     shard_acc = reduce_shard(tank_id, t_samples, 1)
                     tanks_acc[tank_id] = merge_accumulators(tanks_acc[tank_id], shard_acc)
-                    commit_gradient_step(accumulate_micro_batch(empty_grad_accumulator(tank_id, 1), t_samples, grad_cfg), grad_cfg, b_idx)
                     nb = normalize_tank_samples(tank_id, t_samples, norm_rule, precomputed_stats=to_baseline_stats(shard_acc))
-                    evaluate_tank_burn_risk(nb, summarize_accumulator(shard_acc), burn_policy)
+                    shard_report = evaluate_tank_burn_risk(nb, summarize_accumulator(shard_acc), burn_policy)
+                    excluded = tuning_exclusion_keys(shard_report)
+                    tuning_samples = [s for s in t_samples if s.canonical_key() not in excluded]
+                    commit_gradient_step(
+                        accumulate_micro_batch(empty_grad_accumulator(tank_id, 1), tuning_samples, grad_cfg),
+                        grad_cfg, b_idx,
+                    )
             processed += len(raw)
             batch_latencies_ms.append((time.perf_counter() - b_start) * 1000.0)
         elapsed_ms = max(1e-3, (time.perf_counter() - t0) * 1000.0)

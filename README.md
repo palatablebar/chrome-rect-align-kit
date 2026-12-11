@@ -31,7 +31,7 @@ PYTHONPATH=src python3 -m chrome_rect_align.cli demo
 # 运行吞吐、P95 时延与 tracemalloc 峰值内存基准
 PYTHONPATH=src python3 -m chrome_rect_align.cli bench --items 600 --batches 6
 
-# 运行五态等价（逐条/微批/合批/乱序/分片）与故障/撤回/回滚重放校验
+# 运行五态等价（逐条/微批/合批/乱序/分片）与故障/撤回/回滚/干预裁定重放校验（10 项）
 PYTHONPATH=src python3 -m chrome_rect_align.cli fault-replay
 
 # 启动本地 HTTP API 服务
@@ -45,8 +45,8 @@ PYTHONPATH=src python3 -m chrome_rect_align.cli serve --host 127.0.0.1 --port 80
 1. `anode_jig_loader`：阳极挂具电流密度采样接入、因果时间水位截断（阻断未来窗口样本泄露）、空挂具/陪镀件/缺失哨兵零贡献掩码与规范排序。
 2. `bath_ampere_norm`：高基线铬酐槽液电流密度（如 `10^8` 量级偏置）与槽温中心化缩放，防护大底数相减精度丢失，并在零方差与空槽位下稳定输出零偏移。
 3. `tank_cell_reducer`：基于 24 位定点量化 `decimal.Decimal` 的多整流槽位确定性分片归约与平行轴偏移合并，保证逐条、微批、合批、乱序、分片五态精确数值等价，并支持迟到挂具撤回。
-4. `plating_grad_sched`：整流器输出安培梯度微批累积、逻辑步边界统一全局范数限幅与余弦衰减调度，配合配方版本切换自动隔离旧版未提交梯度。
-5. `burn_edge_arbiter`：工件边角烧焦与针孔漂移风险打分、极端大/小分值防上下溢归一权重计算以及离群挂具隔离决策。
+4. `plating_grad_sched`：整流器输出安培梯度微批累积、逻辑步边界统一全局范数限幅与余弦衰减调度；正常件按受镀面积占比加权（小挂具尖峰无法带偏母线），烧边/针孔/疑似即干预件退出本批调参，配合配方版本切换自动隔离旧版未提交梯度。
+5. `burn_edge_arbiter`：工件边角烧焦与针孔漂移风险打分、极端大/小分值防上下溢归一权重计算、离群挂具隔离决策，以及疑似烧边挂具的干预裁定（`INTERVENE_NOW`/`DEFER_CONFIRM`，依据面积占比、母线扰动估计与分值紧迫度量化输出）。
 6. `rectifier_ckpt_db`：SQLite WAL 持久化，维护 `bath_rule_versions`、`jig_commits` 与 `tank_checkpoints` 三张业务表，提供 `BEGIN IMMEDIATE` 乐观锁、幂等重放、撤回标记与版本回滚隔离。
 7. `ampere_replay_bench`：合成高基线/掩码/极值采样负载、五态数值等价对拍器、故障重放验证器与 `tracemalloc` O(N) 内存时延基准。
 
@@ -64,9 +64,9 @@ PYTHONPATH=src python3 -m chrome_rect_align.cli serve --host 127.0.0.1 --port 80
 
 ## 二期演进预留
 
-当前 v1 版本保持核心数值等价与持久化契约稳定，同时在 `docs/DESIGN.md` 与 `docs/SPEC.md` 中预留了三个低耦合二期扩展点：
+当前 v1 版本保持核心数值等价与持久化契约稳定，同时在 `docs/DESIGN.md` 与 `docs/SPEC.md` 中预留了三个低耦合二期扩展点（面积加权调参与疑似干预裁定已在一期落地）：
 
-- 混合动态微批装箱对齐（支持异构挂具面积权重在同一逻辑步内按槽位分组归约）。
+- ~~混合动态微批装箱对齐~~：面积加权分片归约已实现，二期仅需扩展异构挂具面积权重的同逻辑步动态装箱分组。
 - 灰度双版本影子回放与无感回滚隔离（支持新配方版本在影子检查点上并行验证而不干扰主槽位控制）。
 - 自适应离群分片降权与增量对账快照（针对持续针孔漂移分片生成可追溯增量快照）。
 

@@ -137,6 +137,53 @@ class TestPlatingGradSched(unittest.TestCase):
         with self.assertRaises(ValueError):
             merge_grad_accumulators(acc_v1, acc_v2)
 
+    def test_area_weighted_gradient_follows_plating_area_share(self) -> None:
+        wm = 50_000
+        raw = [
+            JigCurrentSample("TANK-CR01", "S1", "J-BIG", 1, wm - 2, 1e8 + 100.0, 55.0, cathode_area_dm2=3.0),
+            JigCurrentSample("TANK-CR01", "S1", "J-SMALL", 2, wm - 1, 1e8 - 50.0, 55.0, cathode_area_dm2=1.0),
+        ]
+        part = ingest_jig_samples(raw, LoaderPolicy(watermark_ms=60_000))
+        cfg = GradSchedConfig(rule_version=1, target_cd_ma=1e8, max_cd_delta=50.0)
+        step = commit_gradient_step(
+            accumulate_micro_batch(empty_grad_accumulator("TANK-CR01", 1), part.all_in_window, cfg), cfg, 0
+        )
+        # residuals +2.0 and -1.0 weighted 3:1 -> 1.25, not the uniform 0.5
+        self.assertAlmostEqual(step.raw_grad, 1.25, places=12)
+        self.assertAlmostEqual(step.area_weight_sum, 4.0, places=12)
+        self.assertEqual(step.active_count, 2)
+
+    def test_area_weighted_micro_batches_match_sharded_cell_derivation(self) -> None:
+        wm = 50_000
+        raw = [
+            JigCurrentSample("TANK-CR01", f"S{i % 2}", f"J{i}", i, wm - i, 1e8 + d, 55.0,
+                             cathode_area_dm2=a)
+            for i, (d, a) in enumerate(
+                [(120.0, 0.8), (-40.0, 1.6), (210.0, 2.4), (80.0, 1.1), (150.0, 0.9), (-20.0, 2.0)]
+            )
+        ]
+        part = ingest_jig_samples(raw, LoaderPolicy(watermark_ms=60_000))
+        cfg = GradSchedConfig(rule_version=1, target_cd_ma=1e8, max_cd_delta=50.0)
+
+        micro_acc = empty_grad_accumulator("TANK-CR01", 1)
+        for i in range(0, len(part.all_in_window), 2):
+            micro_acc = accumulate_micro_batch(micro_acc, part.all_in_window[i : i + 2], cfg)
+        micro_step = commit_gradient_step(micro_acc, cfg, 0)
+
+        cell_step = commit_gradient_step(
+            grad_accumulator_from_tank_cell(reduce_shard("TANK-CR01", part.all_in_window, 1), cfg), cfg, 0
+        )
+        self.assertLess(abs(micro_step.raw_grad - cell_step.raw_grad), 1e-12)
+        self.assertAlmostEqual(micro_step.area_weight_sum, cell_step.area_weight_sum, places=12)
+
+    def test_zero_area_contributor_set_commits_zero_update(self) -> None:
+        cfg = GradSchedConfig(rule_version=1, target_cd_ma=1e8)
+        acc = empty_grad_accumulator("TANK-CR01", 1)
+        update = commit_gradient_step(acc, cfg, 0)
+        self.assertEqual(update.active_count, 0)
+        self.assertEqual(update.area_weight_sum, 0.0)
+        self.assertEqual(update.ampere_delta, 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

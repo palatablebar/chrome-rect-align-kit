@@ -31,10 +31,14 @@ class TestAmpereReplayBench(unittest.TestCase):
         self.assertLess(report.max_delta, 1e-12)
         self.assertEqual(len(report.snapshots), 5)
 
-    def test_fault_replay_passes_all_seven_scenarios(self) -> None:
+    def test_fault_replay_passes_all_ten_scenarios(self) -> None:
         report = run_fault_replay(seed=9913)
         self.assertTrue(report.all_passed)
-        self.assertEqual(len(report.checks), 7)
+        self.assertEqual(len(report.checks), 10)
+        names = {check.name for check in report.checks}
+        self.assertIn("area_weighted_tuning_gradient", names)
+        self.assertIn("burn_pinhole_exit_tuning", names)
+        self.assertIn("suspect_intervention_arbitration", names)
         for check in report.checks:
             self.assertTrue(check.passed, f"Check failed: {check.name} ({check.detail})")
 
